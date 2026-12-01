@@ -437,10 +437,77 @@ def test_half_hour_late_on_a_ladder_shift():
     assert far.schedule.start == 540 and any("mins off the 9:00 start" in f for f in far.flags)
 
 
-def test_short_day_from_the_ladder_is_part_of_a_day():
-    """Peak 24, 27 Aug: 11:00-13:00 is 2 of 8 hrs = 0.25 day (DPAM: "1.25 day" for the cut-off)."""
-    r = tk.calculate_day(DayInput(D, "", "11:00", "13:00"), tk.PEAK_24)
-    assert r.columns["DAYS"] == 0.25 and r.columns["UT"] == 0 and any("short day" in f for f in r.flags)
+def test_short_day_is_a_day_with_undertime():
+    """DPAM, 1 Dec (sample DTR, Nov 18): sched 11-9, 11:00-13:00, break 0 -> 1 day and
+    360 mins Late/UT (8 working hrs - 2 worked). Before, the ladder credited 0.25 day."""
+    for sched, profile in (("11-9", tk.CHICKEN_24), ("", tk.CHICKEN_24), ("11-9", tk.PEAK_24)):
+        for brk in (0, None):                      # printed 0, or blank: a 2-hr day gets no break
+            r = tk.calculate_day(DayInput(D, sched, "11:00", "13:00", break_minutes=brk), profile)
+            assert (r.columns["DAYS"], r.columns["UT"], r.break_minutes) == (1, 360, 0), (sched, brk, r)
+            assert r.regular == 120 and any("half a day or more" in f for f in r.flags), r.flags
+            assert (brk is None) == any("no break counted" in f for f in r.flags), r.flags
+    # the coordinator says they did take the 2-hr break: 8 + 2 hrs of shift, 2 hrs worked
+    r = tk.calculate_day(DayInput(D, "11-9", "11:00", "13:00", break_minutes=120))
+    assert r.columns["UT"] == 480 and any("break of 2 hrs on a 2-hr day (usually none)" in f
+                                          for f in r.flags), r.flags
+
+
+def test_break_hours_move_the_end_of_regular_time():
+    """DPAM, 1 Dec (sample DTR, Nov 13): sched 11-10, 11:00-22:00, break cut to 1 hr ->
+    8 regular + 2 OT (the default 2-hr break gives 1 OT)."""
+    one = tk.calculate_day(DayInput(D, "11-10", "11:00", "22:00", break_minutes=60))
+    assert (one.ot, one.regular, one.columns["UT"], one.columns["DAYS"]) == (120, 480, 0, 1), one
+    assert any("break of 1 hr on a 11-hr day (usually 2 hrs)" in f for f in one.flags), one.flags
+    two = tk.calculate_day(DayInput(D, "11-10", "11:00", "22:00", break_minutes=120))
+    assert (two.ot, two.regular) == (60, 480) and not any("break" in f for f in two.flags), two.flags
+    # Oppa Foods, Nov 10: one read of the printed "2" came back "1" and made 1 hr of OT the
+    # sheet doesn't show; the check names the break as well as the time out
+    misread = tk.calculate_day(DayInput(D, "11-9", "11:00", "21:00", printed_ot=False, break_minutes=60))
+    assert misread.ot == 60 and any("check the time out and the break" in f for f in misread.flags)
+    assert tk.calculate_day(DayInput(D, "11-10", "11:00", "22:00")).ot == 60        # default 2 hrs
+    # no break on a full day: 8 hrs of shift, then OT; leaving at 19:00 is on time
+    none = tk.calculate_day(DayInput(D, "11-9", "11:00", "21:00", break_minutes=0))
+    assert (none.ot, none.columns["UT"]) == (120, 0)
+    assert tk.calculate_day(DayInput(D, "11-9", "11:00", "19:00", break_minutes=0)).columns["UT"] == 0
+    # a short break on a short day still counts undertime against 8 hrs + the break
+    r = tk.calculate_day(DayInput(D, "11-9", "11:00", "17:00", break_minutes=60))
+    assert (r.regular, r.columns["UT"]) == (300, 180), r
+
+
+def test_break_hours_move_night_and_holiday_hours():
+    """Every column follows the break (DPAM, 1 Dec): a 1-hr break on the 14-24 shift ends
+    regular time at 23:00, so 22-23 is NDF and 23-24 NDF OT; on an SH day they go to SH."""
+    r = tk.calculate_day(DayInput(D, "", "14:00", "0:00", break_minutes=60), tk.PEAK_24)
+    assert (r.nd, r.nd_ot, r.ot, r.columns["UT"]) == (60, 60, 0, 0), r
+    full = tk.calculate_day(DayInput(D, "", "14:00", "0:00"), tk.PEAK_24)
+    assert (full.nd, full.nd_ot) == (120, 0)
+    sh = tk.calculate_day(DayInput(D, "12-10", "12:00", "22:00", tag="SH", break_minutes=60))
+    assert sh.columns["SPL. HOL. OT"] == 1 and sh.columns["SPL. HOL."] == 1 and not sh.columns.get("REG. OT")
+    wdo = tk.calculate_day(DayInput(D, "RD", "12:00", "22:00", break_minutes=0))
+    assert wdo.tag == "WDO" and wdo.columns["WDO OT"] == 2 and wdo.columns["WDO"] == 1
+
+
+def test_break_read_off_the_sheet():
+    """BREAK (HR) feeds the day; a misread never sets a break."""
+    good = {"2": 120, "2.00": 120, "1.5": 90, "1": 60, "0": 0, "1:00": 60, "0:30": 30}
+    for text, minutes in good.items():
+        assert tk.break_from_cell(text) == (minutes, None), text
+    for text in ("", "-", "  ", None):
+        assert tk.break_from_cell(text) == (None, None), text
+    for text in ("21", "19:00", "2 | 1", "5", "WDO", "-2"):
+        brk, note = tk.break_from_cell(text)
+        assert brk is None and note and "BREAK read as" in note, (text, brk, note)
+    d = tk.day_from_row({"date": "11/13/26", "schedule": "11-10", "time_in": "11:00",
+                         "time_out": "22:00", "break_hrs": "1"})
+    assert d.break_minutes == 60 and not d.notes
+    bad = tk.day_from_row({"date": "11/13/26", "schedule": "11-10", "time_in": "11:00",
+                           "time_out": "22:00", "break_hrs": "21"})
+    assert bad.break_minutes is None and any("BREAK read as '21'" in n for n in bad.notes)
+    # an unworked day's printed 0 or junk is not a check
+    assert not tk.day_from_row({"date": "11/14/26", "schedule": "absent", "break_hrs": "21"}).notes
+    # the review screen keeps the break when it applies tags
+    res = tk.review_employee("Test", [d])
+    assert res.employee.days[0].break_minutes == 60 and res.employee.days[0].ot == 120
 
 
 def test_eleven_thirty_shift():

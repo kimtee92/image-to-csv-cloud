@@ -20,6 +20,10 @@ Rules (24 Chicken, confirmed by Dom on 23 Nov 2026; his answers win over the
   * Late = minutes after the scheduled start. Undertime = minutes short of the
     10-hr shift, counted from the later of time in and scheduled start. Both are
     summed into one Late/UT figure (Dom: 10-8, in 11:00, out 20:00 = 120 mins).
+  * Break (DPAM, 1 Dec 2026): the shift is 8 working hrs + the day's break, from
+    BREAK (HR) on the sheet or set on review; blank -> 2 hrs, or none on a day of
+    5 hrs or less. Regular time ends at start + 8 hrs + break, so the break moves
+    undertime, OT, NDF and NDF OT alike. A short day is still 1 day, the rest UT.
   * Early in is not OT. OT is time after the scheduled end: from 0.5 hr, in 0.5
     hr steps, rounded down. OT inside 10:00 PM - 6:00 AM is NDF OT instead.
   * NDF is night time inside the scheduled shift. NDF and NDF OT keep the rules
@@ -86,15 +90,17 @@ class Profile:
     nd_step: int = 30
     early_in_is_ot: bool = False
     off_schedule_flag: int = 30         # time in this far from the start -> review
-    half_day_minutes: int = 300         # more than this short -> review
     # (latest time in, shift start) pairs from the template's own ladder, used when
     # the DTR has no schedule; always for Peak 24, whose DTRs never have one.
     time_in_ladder: tuple[tuple[int, int], ...] = ()
     ladder_default_start: int | None = None
     ladder_always: bool = False
-    # A shift taken from the ladder follows the template: the day is credited
-    # min(8 hrs, time out - shift start) / 8 and Late/UT is lateness only.
-    credit_minutes: int = 480
+    # Working time in a shift; the rest of shift_minutes is the default break. A day's
+    # regular time ends at start + work + that day's break (DPAM, 1 Dec 2026).
+    work_minutes: int = 480
+    # Worked this long or less (time out - time in) and the sheet gives no break:
+    # no break is counted ("11:00-13:00 did not reach the break", DPAM, 1 Dec 2026).
+    no_break_minutes: int = 300
 
 
 # DPAM's template (24 Nov 2026): in by 9:30 -> 9-7, by 10:30 -> 10-8, ... by 14:15 -> 14-24.
@@ -289,10 +295,31 @@ def day_from_row(values: dict, default_year: int | None = None) -> "DayInput | N
                 t_out = f"{sched.end // 60 % 24:02d}:{sched.end % 60:02d}"
                 notes.append(f"time out not read: took the scheduled end {t_out} because the "
                              f"sheet prints {normal[0]:g} NORMAL hrs; check it")
+    brk, brk_note = break_from_cell(values.get("break_hrs"))
+    if brk_note and t_in is not None and t_out is not None:
+        notes.append(brk_note)
     return DayInput(d, schedule, t_in, t_out,
                     remarks=" | ".join(dict.fromkeys(marks)),
                     holiday_pay=pay.group(0) if pay else None,
-                    printed_ot=_printed_ot(values), notes=tuple(notes))
+                    printed_ot=_printed_ot(values), notes=tuple(notes), break_minutes=brk)
+
+
+def break_from_cell(text) -> tuple[int | None, str | None]:
+    """BREAK (HR) as printed ("2", "1.5", "0", "1:00") -> (minutes, None).
+
+    Blank or "-" -> (None, None): the default applies. Anything else (two numbers,
+    a clock time, more than 4 hrs) -> (None, a note), so a misread never sets a break.
+    """
+    s = str(text or "").strip()
+    if not s or re.fullmatch(r"[-–—~.]+", s):
+        return None, None
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", s)
+    if m and int(m.group(1)) * 60 + int(m.group(2)) <= 240:
+        return int(m.group(1)) * 60 + int(m.group(2)), None
+    nums = _numbers(s)
+    if not m and len(nums) == 1 and 0 <= nums[0] <= 4 and not re.search(r"[A-Za-z]", s):
+        return round(nums[0] * 60), None
+    return None, f"BREAK read as {s!r}: used the default break; check the scan"
 
 
 def align_years(days: list[DayInput]) -> list[DayInput]:
@@ -388,6 +415,7 @@ class DayInput:
     printed_ot: bool | None = None  # does the sheet print any OT that day? None: can't tell
     notes: tuple = ()             # what reading the row assumed; shown as checks
     extra_ut: int = 0             # minutes entered on the review screen (an overbreak, DPAM 24 Nov)
+    break_minutes: int | None = None  # BREAK (HR) off the sheet or set on review; None = default
 
 
 @dataclass
@@ -405,8 +433,11 @@ class DayResult:
     flags: list[str] = field(default_factory=list)
     suggested_tag: str | None = None
     schedule: Schedule | None = None
-    credit: float = 0.0                       # share of a day credited (1 unless a short ladder day)
+    credit: float = 0.0                       # day credit: 1 for every worked day
     extra_ut: int = 0                         # Late/UT minutes entered on review
+    break_minutes: int = 0                    # the break the day was calculated with
+    break_source: str = ""                    # "sheet" (read or entered) or "default"
+    regular: int = 0                          # regular minutes: in the shift, less the break
 
 
 def calculate_day(day: DayInput, profile: Profile = CHICKEN_24) -> DayResult:
@@ -466,24 +497,47 @@ def calculate_day(day: DayInput, profile: Profile = CHICKEN_24) -> DayResult:
         res.flags.append(f"time in {t_in // 60}:{t_in % 60:02d} is "
                          f"{abs(t_in - start)} mins off the {start // 60}:{start % 60:02d} start")
 
+    # The break (DPAM, 1 Dec 2026): 8 working hrs + the day's break make the shift, so a
+    # shorter break ends regular time earlier (OT starts sooner) and no break on a short
+    # day leaves only the 8 hrs to count undertime against.
+    span = t_out - t_in
+    def hr_text(m: int) -> str:
+        return f"{m / 60:g} hr" + ("" if m == 60 else "s")
+    usual = 0 if span <= profile.no_break_minutes else profile.shift_minutes - profile.work_minutes
+    if day.break_minutes is not None:
+        brk, res.break_source = max(0, min(int(day.break_minutes), 240)), "sheet"
+        # A break off the usual moves OT and undertime, and a misread "2" -> "1" would add
+        # an hour of OT on its own (Oppa Foods, Nov 10: one read of three), so show it.
+        if brk != usual:
+            res.flags.append(f"break of {hr_text(brk)} on a {span / 60:g}-hr day (usually "
+                             f"{hr_text(usual) if usual else 'none'}): check it")
+    elif span <= profile.no_break_minutes:
+        brk, res.break_source = 0, "default"
+        res.flags.append(f"no break counted: {hr_text(span)} worked, half a day or less; "
+                         "enter the break if one was taken")
+    else:
+        brk, res.break_source = profile.shift_minutes - profile.work_minutes, "default"
+    res.break_minutes = brk
+    end = start + profile.work_minutes + brk
+
     res.late = max(0, t_in - start)
-    credit = 1.0
     if from_ladder and res.late == profile.off_schedule_flag:
         # a tick through "10:00" reads as "10:30" (DPAM, Aug 2026): exactly the ladder's edge
         res.flags.append(f"{res.late} mins late ({t_in // 60}:{t_in % 60:02d}): check the time in on the scan")
     if from_ladder:
-        # DPAM template: DAYS = min(8 hrs, out - shift start) / 8; Late/UT is lateness only.
-        credit = round(min(profile.credit_minutes, max(0, t_out - start)) / profile.credit_minutes, 4)
-        if credit < 1:
-            res.flags.append(f"short day: credited {credit:g} of a day "
-                             f"({(t_out - start) / 60:g} hrs from the {start // 60}:{start % 60:02d} start)")
+        # Late is the minutes after the shift start the ladder picked; leaving before the
+        # 8 hrs + break are up is undertime. (DPAM's Aug template credited a short day as a
+        # part of a day instead; on 1 Dec they asked for a full day plus undertime.)
+        res.undertime = max(0, end - t_out)
     else:
         # Late + undertime (Dom #2): short time counts from the later of in and start.
         worked_span = t_out - max(t_in, start)
-        res.undertime = max(0, profile.shift_minutes - worked_span)
-        if res.late + res.undertime > profile.half_day_minutes:
-            res.flags.append(f"{res.late + res.undertime} mins late/short: more than half a day")
+        res.undertime = max(0, (end - start) - worked_span)
+    if res.late + res.undertime >= profile.work_minutes // 2:
+        res.flags.append(f"{res.late + res.undertime} mins late/short: half a day or more")
+    credit = 1.0                                # every worked day is a day (DPAM, 1 Dec 2026)
     res.credit = credit
+    res.regular = max(0, min(t_out, end) - max(t_in, start) - brk)
 
     # Night time inside the shift; early-in time is not counted (24 Chicken).
     inside0 = t_in if profile.early_in_is_ot else max(t_in, start)
@@ -506,7 +560,7 @@ def calculate_day(day: DayInput, profile: Profile = CHICKEN_24) -> DayResult:
             and not re.search(r"(?<![A-Z])OT(?![A-Z])", str(day.remarks or "").upper())):
         hrs = (res.ot + res.nd_ot) / 60
         res.flags.append(f"the times give {hrs:g} hr OT but the sheet shows no OT "
-                         "that day: check the time out")
+                         "that day: check the time out" + (" and the break" if brk < usual else ""))
 
     day_col, ot_col, nd_col, ndot_col = TAG_MATRIX[tag]
     cols = res.columns

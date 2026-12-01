@@ -2694,7 +2694,7 @@
     let tkClients = [];
     let tkTags = {};          // "fileName|YYYY-MM-DD" -> tag ("" = regular)
     let tkAdjust = {};        // "fileName|YYYY-MM-DD" -> Late/UT minutes added by hand (overbreak)
-    let tkEdited = {};        // "fileName|YYYY-MM-DD" -> {in, out} as first read, for days edited on review
+    let tkEdited = {};        // "fileName|YYYY-MM-DD" -> {in, out, brk} as first read, for days edited on review
     let tkHolidays = [];      // [{date, kind, name}] local holidays for this batch
     let tkData = null;
     let tkOpen = {};          // employee index -> expanded
@@ -2788,32 +2788,54 @@
       const di = h.findIndex(x => /date/.test(x));
       const ii = h.findIndex(x => /time\s*in|first\s*in/.test(x));
       const oi = h.findIndex(x => /time\s*out|final\s*out/.test(x));
+      const bi = h.findIndex(x => /break/.test(x));
       if (di < 0 || ii < 0 || oi < 0) return null;
       const [, mm, dd] = isoDate.split('-').map(Number);
       const row = (r.rows || []).find(row => {
         const m = String(row[di] || '').match(/^\s*(\d{1,2})[\/.-](\d{1,2})/);
         return m && +m[1] === mm && +m[2] === dd;
       });
-      return row ? { row, ii, oi } : null;
+      return row ? { row, ii, oi, bi } : null;
+    }
+
+    // Write one review edit into the extracted row, remembering what was read first.
+    function tkEditRow(fileName, date, col, value) {
+      const r = batchResults.find(x => x.fileName === fileName && x.status === 'done');
+      const hit = r && tkRowFor(r, date);
+      if (!hit || hit[col] < 0) { alert('Could not find this day in the extracted table.'); return; }
+      const cell = i => (i < 0 ? '' : String(hit.row[i] ?? ''));
+      const key = `${fileName}|${date}`;
+      if (!tkEdited[key]) tkEdited[key] = { in: cell(hit.ii), out: cell(hit.oi), brk: cell(hit.bi) };
+      while (hit.row.length <= hit[col]) hit.row.push('');
+      hit.row[hit[col]] = value;
+      const first = tkEdited[key];
+      first.times = cell(hit.ii) !== first.in || cell(hit.oi) !== first.out;
+      first.brkChanged = cell(hit.bi).trim() !== first.brk.trim();
+      if (!first.times && !first.brkChanged) delete tkEdited[key];
+      if (batchResults.indexOf(r) === activeResultIndex) renderTable();
+      computeTimekeeping();
     }
 
     function setTkTime(fileName, date, which, value) {
-      const r = batchResults.find(x => x.fileName === fileName && x.status === 'done');
-      const hit = r && tkRowFor(r, date);
-      if (!hit) { alert('Could not find this day in the extracted table.'); return; }
       const v = String(value || '').trim();
       if (v && !/^\d{1,2}:\d{2}$/.test(v)) {
         alert('Enter the time as HH:MM, for example 21:30.');
         renderTimekeeping();
         return;
       }
-      const key = `${fileName}|${date}`;
-      if (!tkEdited[key]) tkEdited[key] = { in: hit.row[hit.ii], out: hit.row[hit.oi] };
-      hit.row[which === 'in' ? hit.ii : hit.oi] = v;
-      const first = tkEdited[key];
-      if (hit.row[hit.ii] === first.in && hit.row[hit.oi] === first.out) delete tkEdited[key];
-      if (batchResults.indexOf(r) === activeResultIndex) renderTable();
-      computeTimekeeping();
+      tkEditRow(fileName, date, which === 'in' ? 'ii' : 'oi', v);
+    }
+
+    // Break hours for one day (DPAM, 1 Dec): 2 regular, 1 reduced, 0 none. Blank = the default.
+    function setTkBreak(fileName, date, value) {
+      const v = String(value ?? '').trim();
+      const n = Number(v);
+      if (v && (!/^\d+(\.\d+)?$/.test(v) || n > 4 || Math.round(n * 60) % 30)) {
+        alert('Enter the break in hours, from 0 to 4, in half hours (for example 2, 1.5, 1 or 0).');
+        renderTimekeeping();
+        return;
+      }
+      tkEditRow(fileName, date, 'bi', v === '' ? '' : String(n));
     }
 
     function setTkAdjust(fileName, date, value) {
@@ -2898,7 +2920,7 @@
         const empFlags = e.flags.filter(f => !/^\d{4}-\d{2}-\d{2}:/.test(f));
         if (empFlags.length) detail += `<p class="text-xs mb-2" style="color:#d68a00;">${empFlags.map(escapeHtml).join('<br>')}</p>`;
         detail += `<div class="overflow-x-auto"><table class="text-xs w-full"><thead><tr>` +
-          ['Date', 'Schedule', 'In', 'Out', 'Marks', 'Tag', 'Hours', 'Late/UT', 'Check'].map(h => `<th ${th}>${h}</th>`).join('') +
+          ['Date', 'Schedule', 'In', 'Out', 'Break (hr)', 'Marks', 'Tag', 'Hours', 'Late/UT', 'Check'].map(h => `<th ${th}>${h}</th>`).join('') +
           `</tr></thead><tbody>`;
         for (const d of e.days) {
           const options = TK_TAGS.map(([v, label]) =>
@@ -2920,22 +2942,37 @@
             .filter(([c]) => !['DAYS', 'WDO', 'SPL. HOL.', 'SPL. HOL. / WDO', 'LEG. HOL.', 'LEG. HOL. / WDO', 'U.LEG. HOL.', 'UT'].includes(c))
             .map(([c, v]) => `${escapeHtml(TK_SHORT[c] || c)} ${tkNum(c, v)}`).join(' · ');
           const credit = d.columns['U.LEG. HOL.'] ? 'ULH 1 day' : '';
+          const regular = d.worked ? `Reg ${tkNum('', (d.regular || 0) / 60) || 0}` : '';
           const edited = tkEdited[`${e.file}|${d.date}`];
-          const dayFlags = edited
-            ? [`times edited by hand (read as ${edited.in || '-'} to ${edited.out || '-'})`, ...d.flags] : d.flags;
+          const editNotes = [];
+          if (edited && edited.times)
+            editNotes.push(`times edited by hand (read as ${edited.in || '-'} to ${edited.out || '-'})`);
+          if (edited && edited.brkChanged)
+            editNotes.push(`break set by hand (sheet: ${edited.brk.trim() || 'blank'})`);
+          const brkEdited = !!(edited && edited.brkChanged);
+          const dayFlags = [...editNotes, ...d.flags];
           const bg = dayFlags.length ? 'background:rgba(214,138,0,0.08);' : '';
+          const brkInput = d.worked
+            ? `<input type="number" min="0" max="4" step="0.5" value="${d.break == null ? '' : d.break / 60}" ` +
+              `title="Break hours for this day: 2 regular, 1 reduced, 0 none or half day. ` +
+              `${d.break_source === 'default' ? 'Not on the sheet: default used. ' : ''}Clear it to go back to the default." ` +
+              `onchange="setTkBreak(${fileArg}, '${d.date}', this.value)" class="text-xs rounded px-1 py-0.5" ` +
+              `style="width:3.4rem;background:var(--aero-input-bg);border:1px solid ${brkEdited ? '#d68a00' : 'var(--aero-input-border)'};` +
+              `color:${d.break_source === 'default' ? 'var(--aero-text3)' : 'var(--aero-text)'};">`
+            : '';
           detail += `<tr style="${bg}">` +
             `<td ${td}>${d.date.slice(5)} ${d.weekday}</td>` +
             `<td ${td}>${escapeHtml(d.schedule)}</td>` +
             ['in', 'out'].map(w => `<td ${td}><input type="text" inputmode="numeric" value="${escapeHtml(w === 'in' ? d.time_in : d.time_out)}" ` +
               `placeholder="HH:MM" title="Correct the time ${w} (HH:MM, 24-hour)" ` +
               `onchange="setTkTime(${fileArg}, '${d.date}', '${w}', this.value)" class="text-xs rounded px-1 py-0.5" ` +
-              `style="width:3.6rem;background:var(--aero-input-bg);border:1px solid ${edited ? '#d68a00' : 'var(--aero-input-border)'};color:var(--aero-text);"></td>`).join('') +
+              `style="width:3.6rem;background:var(--aero-input-bg);border:1px solid ${edited && edited.times ? '#d68a00' : 'var(--aero-input-border)'};color:var(--aero-text);"></td>`).join('') +
+            `<td ${td}>${brkInput}</td>` +
             `<td ${td}>${escapeHtml(d.remarks)}</td>` +
             `<td class="px-2 py-1" style="color:var(--aero-text);border-bottom:1px solid var(--aero-glass-border);min-width:200px;max-width:320px;white-space:normal;">` +
             `<select onchange="setTkTag(${fileArg}, '${d.date}', this.value)" class="text-xs rounded px-1 py-0.5" ` +
             `style="background:var(--aero-input-bg);border:1px solid var(--aero-input-border);color:var(--aero-text);">${options}</select>${sug}</td>` +
-            `<td ${td}>${[hours, credit].filter(Boolean).join(' · ')}</td>` +
+            `<td ${td}>${[regular, hours, credit].filter(Boolean).join(' · ')}</td>` +
             `<td ${td} style="white-space:nowrap;">${d.late + d.undertime ? (d.late + d.undertime) : ''}` +
             (d.worked ? ` <input type="number" min="0" step="1" value="${d.extra_ut || ''}" placeholder="+min" ` +
               `title="Late/UT minutes the times don't show (e.g. an overbreak); added to this day" ` +
